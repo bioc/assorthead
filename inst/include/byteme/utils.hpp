@@ -34,7 +34,6 @@ std::size_t safe_read(unsigned char* buffer, std::size_t n, Func_ fun) {
     return n - remaining;
 }
 
-
 template<typename Cap_, bool non_zero_, class Func_>
 void safe_write(const unsigned char* buffer, std::size_t n, Func_ fun) {
     constexpr auto total = std::numeric_limits<Cap_>::max();
@@ -52,6 +51,25 @@ void safe_write(const unsigned char* buffer, std::size_t n, Func_ fun) {
     }
 
     fun(buffer, n);
+}
+
+template<typename Overall_, typename Value_>
+void safe_update_position(Overall_& overall, Value_ value, bool& failed) {
+    if (sanisizer::is_less_than(sanisizer::get_max<Overall_>() - overall, value)) {
+        failed = true;
+    } else {
+        overall += value;
+    }
+}
+
+template<typename Overall_, typename Value_>
+Overall_ safe_report_position(Overall_ overall, Value_ value, bool failed) { 
+    // Don't take the above arguments by reference, as we'll re-use the update code to modify them locally.
+    safe_update_position(overall, value, failed);
+    if (failed) {
+        throw std::overflow_error("detected wraparound in the total number of bytes");
+    }
+    return overall;
 }
 
 }

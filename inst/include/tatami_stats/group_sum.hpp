@@ -10,6 +10,7 @@
 
 #include "tatami/tatami.hpp"
 #include "sanisizer/sanisizer.hpp"
+#include "jiwoo/jiwoo.hpp"
 
 /**
  * @file group_sum.hpp
@@ -44,8 +45,8 @@ void group_sum_direct(
     bool row,
     const tatami::Matrix<Value_, Index_>& mat,
     const Group_* group,
-    const std::size_t num_groups,
-    std::vector<Output_*>& output,
+    const Group_ num_groups,
+    const std::vector<Output_*>& output,
     const GroupSumOptions& opt
 ) {
     const Index_ dim = (row ? mat.nrow() : mat.ncol());
@@ -125,8 +126,8 @@ void group_sum_running(
     bool row,
     const tatami::Matrix<Value_, Index_>& mat,
     const Group_* group,
-    const std::size_t num_groups,
-    std::vector<Output_*>& output,
+    const Group_ num_groups,
+    const std::vector<Output_*>& output,
     const GroupSumOptions& opt
 ) {
     const Index_ dim = (row ? mat.nrow() : mat.ncol());
@@ -134,34 +135,32 @@ void group_sum_running(
     const bool is_sparse = mat.is_sparse();
 
     const auto do_parallel = opt.num_threads > 1;
-    std::optional<std::vector<std::optional<std::vector<std::vector<Output_> > > > > all_partial_sums;
+    std::optional<std::vector<std::optional<jiwoo::EquilengthArrays<Output_> > > > all_partial_sums;
     if (do_parallel) {
         all_partial_sums.emplace(sanisizer::cast<I<decltype(all_partial_sums->size())> >(opt.num_threads - 1));
     }
 
-    for (std::size_t g = 0; g < num_groups; ++g) {
+    for (Group_ g = 0; g < num_groups; ++g) {
         std::fill_n(output[g], dim, 0);
     }
 
     const auto nused = tatami::parallelize([&](int thread, Index_ start, Index_ len) -> void {
-        // If we can, directly dump it to the output pointers, otherwise put it into a temporary.
-        // This will eventually be moved to all_partial_sums but we use a local variable to try to mitigate false sharing.
-        Output_** sum_ptrs;
-        std::optional<std::vector<std::vector<Output_> > > cur_sums;
-        std::optional<std::vector<Output_*> > cur_ptrs;
+        // If we can, directly dump the sum to the output pointers, otherwise put it into a temporary.
+        std::optional<jiwoo::EquilengthArrays<Output_> > cur_sums;
+
+        Output_* const * sum_ptrs;
         if (!do_parallel) {
             sum_ptrs = output.data();
         } else {
             if (thread == 0) {
                 sum_ptrs = output.data();
             } else {
-                cur_sums.emplace(tatami::cast_Index_to_container_size<std::vector<std::vector<Output_> > >(num_groups));
-                cur_ptrs.emplace(tatami::cast_Index_to_container_size<std::vector<Output_*> >(num_groups));
-                for (std::size_t g = 0; g < num_groups; ++g) {
-                    tatami::resize_container_to_Index_size((*cur_sums)[g], dim);
-                    (*cur_ptrs)[g] = (*cur_sums)[g].data();
-                }
-                sum_ptrs = cur_ptrs->data();
+                cur_sums.emplace(
+                    sanisizer::Cast(num_groups),
+                    static_cast<std::size_t>(dim), // cast is safe due to the tatami contract.
+                    0
+                ); 
+                sum_ptrs = cur_sums->get();
             }
         }
 
@@ -183,9 +182,7 @@ void group_sum_running(
                     [&]() -> void {
                         for (Index_ i = 0; i < range.number; ++i) {
                             const auto val = range.value[i];
-                            if (!std::isnan(val)) {
-                                sum_ptr[range.index[i]] += val;
-                            }
+                            sum_ptr[range.index[i]] += (std::isnan(val) ? 0 : val); // slightly nicer for vectorization.
                         }
                     },
                     [&]() -> void {
@@ -209,9 +206,7 @@ void group_sum_running(
                     [&]() -> void {
                         for (Index_ d = 0; d < dim; ++d) {
                             const auto val = ptr[d];
-                            if (!std::isnan(val)) {
-                                sum_ptr[d] += val;
-                            }
+                            sum_ptr[d] += (std::isnan(val) ? 0 : val); // slightly nicer for vectorization.
                         }
                     },
                     [&]() -> void {
@@ -231,10 +226,10 @@ void group_sum_running(
     }, otherdim, opt.num_threads);
 
     if (do_parallel) {
-        for (std::size_t g = 0; g < num_groups; ++g) {
+        for (Group_ g = 0; g < num_groups; ++g) {
             const auto cur_out = output[g];
             for (int u = 1; u < nused; ++u) {
-                const auto& cur_sum = (*((*all_partial_sums)[u - 1]))[g];
+                const auto cur_sum = (*((*all_partial_sums)[u - 1]))[g];
                 for (Index_ d = 0; d < dim; ++d) {
                     cur_out[d] += cur_sum[d];
                 }
@@ -273,8 +268,8 @@ void group_sum(
     bool row,
     const tatami::Matrix<Value_, Index_>& mat,
     const Group_* group,
-    const std::size_t num_groups,
-    std::vector<Output_*>& output,
+    const Group_ num_groups,
+    const std::vector<Output_*>& output,
     const GroupSumOptions& opt
 ) {
     if (mat.prefer_rows() == row) {
@@ -312,13 +307,13 @@ std::vector<std::vector<Output_> > group_sum(
     bool row,
     const tatami::Matrix<Value_, Index_>& mat,
     const Group_* group,
-    const std::size_t num_groups,
+    const Group_ num_groups,
     const GroupSumOptions& opt
 ) {
     auto output = sanisizer::create<std::vector<std::vector<Output_> > >(num_groups);
     auto ptrs = sanisizer::create<std::vector<Output_*> >(num_groups);
     const Index_ dim = (row ? mat.nrow() : mat.ncol());
-    for (std::size_t g = 0; g < num_groups; ++g) {
+    for (Group_ g = 0; g < num_groups; ++g) {
         tatami::resize_container_to_Index_size(output[g], dim
 #ifdef TATAMI_STATS_TEST_DIRTY
             , -1

@@ -17,7 +17,10 @@
 #include <memory>
 #include <cstddef>
 
+#include "sanisizer/sanisizer.hpp"
+
 #include "Reader.hpp"
+#include "utils.hpp"
 
 namespace byteme {
 
@@ -86,6 +89,7 @@ private:
     // Standard guarantees this to be at least 64 bits, which is more than that of size_t.
     // We don't use uint64_t because that might not be defined by the implementation.
     unsigned long long my_overall = 0;
+    bool my_overall_failed = false;
 
 public:
     /**
@@ -101,7 +105,7 @@ public:
         }
 
         my_current = 0;
-        my_overall += my_available;
+        safe_update_position(my_overall, my_available, my_overall_failed);
 
         const auto buffer_size = get_buffer_size();
         if (my_available == buffer_size) {
@@ -123,10 +127,12 @@ public:
     }
 
     /**
+     * This method may throw an exception if the number of bytes read from the input cannot be held in an `unsigned long long`.
+     *
      * @return The position of the current byte since the start of the input.
      */
     unsigned long long position() const {
-        return my_overall + my_current;
+        return safe_report_position(my_overall, my_current, my_overall_failed);
     }
 
     /**
@@ -183,7 +189,7 @@ public:
 
         // Directly filling the output array, bypassing our buffer.
         while (number >= buffer_size) {
-            my_overall += my_available;
+            safe_update_position(my_overall, my_available, my_overall_failed);
             my_available = refill(output);
 
             output += my_available;
@@ -196,7 +202,7 @@ public:
         }
 
         // Filling the cache and copying the remainder into the output array.
-        my_overall += my_available;
+        safe_update_position(my_overall, my_available, my_overall_failed);
         my_available = refill();
 
         const auto to_use = std::min(my_available, number);
@@ -215,24 +221,9 @@ public:
 
 public:
     /**
-     * Extract up to `number` bytes from the buffer and store them in the `output`, stopping on the last byte.
-     * This is equivalent to calling `extract(X - 1, output)` and then setting `output[X - 1] = get()` without any additional `advance()`,
-     * where `X` is the return value of this method, i.e., the smaller of `number` and the number of remaining bytes in the `Reader`.
-     * Users should only call this method if `valid()` is true.
-     *
-     * To be clear, `extract_until()` differs from `extract()` in that the former does not advance past the final extracted byte.
-     * This is occasionally useful in loops where `advance()` is called before `get()`.
-     * Calling `advance()` and then `extract_until()` is equivalent to `X` iterations of a `advance()` + `get()` loop.
-     *
-     * @param number Number of bytes to extract.
-     * This should be positive.
-     * @param[out] output Pointer to an output buffer of length `number`.
-     * This is filled with up to `number` bytes from the source.
-     *
-     * @return The number of bytes that were successfully read into `output`, i.e., `X`.
-     * This is less than `number` iff no more bytes are available in the source. 
-     * On return, the value of `get()` will be equal to `output[X - 1]`.
+     * @cond
      */
+    // Soft-deprecated, for back-compatibility only.
     std::size_t extract_until(std::size_t number, Type_* output) {
         const auto original = number;
         assert(number > 0);
@@ -309,6 +300,9 @@ public:
 
         return original - number;
     }
+    /**
+     * @endcond
+     */
 };
 
 /**
@@ -386,7 +380,7 @@ public:
 
         try {
             this->initialize();
-        } catch (std::exception& e) {
+        } catch (...) {
             // Killing thread as destructor won't be called if the constructor didn't finish.
             kill_thread();
             throw;

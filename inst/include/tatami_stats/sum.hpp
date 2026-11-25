@@ -149,9 +149,7 @@ void sum_running(bool row, const tatami::Matrix<Value_, Index_>& mat, Output_* o
                     [&]() -> void {
                         for (Index_ i = 0; i < out.number; ++i) {
                             const auto val = out.value[i];
-                            if (!std::isnan(val)) {
-                                sum_ptr[out.index[i]] += val;
-                            }
+                            sum_ptr[out.index[i]] += (std::isnan(val) ? 0 : val); // slightly nicer for vectorization.
                         }
                     },
                     [&]() -> void {
@@ -173,9 +171,7 @@ void sum_running(bool row, const tatami::Matrix<Value_, Index_>& mat, Output_* o
                     [&]() -> void {
                         for (Index_ i = 0; i < dim; ++i) {
                             const auto val = ptr[i];
-                            if (!std::isnan(val)) {
-                                sum_ptr[i] += val;
-                            }
+                            sum_ptr[i] += (std::isnan(val) ? 0 : val); // slightly nicer for vectorization.
                         }
                     },
                     [&]() -> void {

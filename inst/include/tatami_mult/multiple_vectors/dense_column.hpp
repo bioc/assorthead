@@ -4,9 +4,11 @@
 #include <cstddef>
 #include <vector>
 #include <optional>
+#include <algorithm>
 
 #include "tatami/tatami.hpp"
 #include "sanisizer/sanisizer.hpp"
+#include "jiwoo/jiwoo.hpp"
 
 #include "../utils.hpp"
 
@@ -80,9 +82,9 @@ void multiply_dense_column_with_multiple_vectors_internal(
         std::vector<std::vector<LeftValue_> > left_buffers;
         std::vector<const LeftValue_*> left_ptrs;
         {
-            const LeftIndex_ max_block_cols = sanisizer::min(length, options.primary_block_size);
+            const auto max_block_cols = sanisizer::min(length, options.primary_block_size);
             left_buffers.reserve(max_block_cols);
-            for (LeftIndex_ cd = 0; cd < max_block_cols; ++cd) {
+            for (I<decltype(max_block_cols)> cd = 0; cd < max_block_cols; ++cd) {
                 left_buffers.emplace_back(tatami::cast_Index_to_container_size<std::vector<LeftValue_> >(left_NR));
             }
             sanisizer::resize(left_ptrs, max_block_cols);
@@ -90,8 +92,8 @@ void multiply_dense_column_with_multiple_vectors_internal(
 
         LeftIndex_ cd = 0;
         while (cd < length) {
-            const LeftIndex_ cd_num = sanisizer::min(options.primary_block_size, length - cd);
-            for (LeftIndex_ cd_counter = 0; cd_counter < cd_num; ++cd_counter) {
+            const auto cd_num = sanisizer::min(options.primary_block_size, length - cd);
+            for (I<decltype(cd_num)> cd_counter = 0; cd_counter < cd_num; ++cd_counter) {
                 left_ptrs[cd_counter] = ext->fetch(left_buffers[cd_counter].data());
             }
 
@@ -102,7 +104,7 @@ void multiply_dense_column_with_multiple_vectors_internal(
                 while (lr < left_NR) {
                     const LeftIndex_ lr_end = lr + sanisizer::min(options.secondary_block_size, left_NR - lr);
 
-                    for (LeftIndex_ cd_counter = 0; cd_counter < cd_num; ++cd_counter) {
+                    for (I<decltype(cd_num)> cd_counter = 0; cd_counter < cd_num; ++cd_counter) {
                         const auto matcol = left_ptrs[cd_counter];
                         for (auto rv_copy = rv; rv_copy < rv_end; ++rv_copy) {
                             const Output mult = get_right_vector(rv_copy)[start + cd + cd_counter];
@@ -236,19 +238,67 @@ void multiply_dense_column_with_multiple_vectors(
     const std::vector<Output_*>& output,
     const MultiplyDenseColumnWithMultipleVectorsOptions& options
 ) {
+    const auto left_NR = left.nrow();
+    const auto common_dim = left.ncol();
     const auto right_vectors = right.size();
     typedef I<decltype(right_vectors)> RightVectors;
-    multiply_dense_column_with_multiple_vectors(
-        left,
-        right_vectors,
-        [&](const RightVectors rv) -> const RightValue_* {
-            return right[rv];
-        },
-        [&](const RightVectors rv) -> Output_* {
-            return output[rv];
-        },
-        options
-    );
+    for (RightVectors rv = 0; rv < right_vectors; ++rv) {
+        std::fill_n(output[rv], left_NR, 0);
+    }
+
+    const bool do_parallel = options.num_threads > 1;
+    std::optional<std::vector<std::optional<jiwoo::EquilengthArrays<Output_> > > > tmp_results;
+    if (do_parallel) {
+        tmp_results.emplace(sanisizer::cast<I<decltype(tmp_results->size())> >(options.num_threads - 1));
+    }
+
+    const auto num_used = tatami::parallelize([&](int t, LeftIndex_ start, LeftIndex_ length) -> void {
+        std::optional<jiwoo::EquilengthArrays<Output_> > tmp_output;
+
+        Output_* const * output_ptrs;
+        if (!do_parallel || t == 0) {
+            output_ptrs = output.data();
+        } else {
+            tmp_output.emplace(
+                sanisizer::cast<I<decltype(tmp_output->size())> >(right_vectors),
+                static_cast<std::size_t>(left_NR), // cast to size_t is safe due to the tatami contract.
+                0
+            );
+            output_ptrs = tmp_output->get();
+        }
+
+        multiply_dense_column_with_multiple_vectors_internal(
+            left,
+            start,
+            length,
+            left_NR,
+            right_vectors,
+            [&](const RightVectors rv) -> const RightValue_* {
+                return right[rv];
+            },
+            [&](const RightVectors rv) -> Output_* {
+                return output_ptrs[rv];
+            },
+            options
+        );
+
+        if (do_parallel && t > 0) {
+            (*tmp_results)[t - 1] = std::move(tmp_output);
+        }
+    }, common_dim, options.num_threads);
+
+    if (do_parallel) {
+        for (int u = 1; u < num_used; ++u) {
+            const auto& tmp = *((*tmp_results)[u - 1]);
+            for (RightVectors rv = 0; rv < right_vectors; ++rv) {
+                const auto tmpvec = tmp[rv];
+                const auto outptr = output[rv];
+                for (LeftIndex_ lr = 0; lr < left_NR; ++lr) {
+                    outptr[lr] += tmpvec[lr];
+                }
+            }
+        }
+    }
 }
 
 }

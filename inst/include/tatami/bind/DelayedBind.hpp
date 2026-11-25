@@ -3,11 +3,12 @@
 
 #include "../base/Matrix.hpp"
 #include "../utils/new_extractor.hpp"
-#include "../utils/ConsecutiveOracle.hpp"
-#include "../utils/FixedOracle.hpp"
 #include "../utils/PseudoOracularExtractor.hpp"
 #include "../utils/copy.hpp"
 #include "../utils/Index_to_container.hpp"
+
+#include "CompressedMapping.hpp"
+#include "split_oracles.hpp"
 
 #include <numeric>
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include <array>
 #include <type_traits>
 #include <cstddef>
+#include <limits>
 
 /**
  * @file DelayedBind.hpp
@@ -31,19 +33,16 @@ namespace tatami {
  */
 namespace DelayedBind_internal {
 
-/**********************
- *** Dense parallel ***
- **********************/
-
 template<typename Index_, class Initialize_>
 Index_ initialize_parallel_block(
     const std::vector<Index_>& cumulative, 
-    const std::vector<Index_>& mapping,
+    const CompressedMapping<Index_>& mapping,
     const Index_ block_start, 
     const Index_ block_length, 
     const Initialize_ init
 ) {
-    if (mapping.empty()) {
+    const Index_ nmats = cumulative.size() - 1; // Number of matrices is guaranteed to fit in Index_, see reasoning in the DelayedBind constructor.
+    if (nmats == 0) {
         return 0;
     }
 
@@ -51,10 +50,9 @@ Index_ initialize_parallel_block(
     Index_ actual_start = block_start - cumulative[start_index];
     const Index_ block_end = block_start + block_length;
 
-    const Index_ nmats = cumulative.size() - 1; // Number of matrices is guaranteed to fit in Index_, see reasoning in the DelayedBind constructor.
     for (Index_ index = start_index; index < nmats; ++index) {
         const Index_ submat_end = cumulative[index + 1]; 
-        bool not_final = (block_end > submat_end);
+        const bool not_final = (block_end > submat_end);
         const Index_ actual_end = (not_final ? submat_end : block_end) - cumulative[index];
         init(index, actual_start, actual_end - actual_start);
         if (!not_final) {
@@ -69,7 +67,7 @@ Index_ initialize_parallel_block(
 template<typename Index_, class Initialize_>
 void initialize_parallel_index(
     const std::vector<Index_>& cumulative, 
-    const std::vector<Index_>& mapping,
+    const CompressedMapping<Index_>& mapping,
     const std::vector<Index_>& indices, 
     const Initialize_ init
 ) {
@@ -94,12 +92,16 @@ void initialize_parallel_index(
     }
 }
 
+/**********************
+ *** Dense parallel ***
+ **********************/
+
 template<bool oracle_, typename Value_, typename Index_>
 class  ParallelDense final : public DenseExtractor<oracle_, Value_, Index_> {
 public:
     ParallelDense(
         const std::vector<Index_>&, // Not used, just provided for consistency with other constructors.
-        const std::vector<Index_>&,
+        const CompressedMapping<Index_>&, // Ditto.
         const std::vector<std::shared_ptr<const Matrix<Value_, Index_> > >& matrices, 
         const bool row,
         MaybeOracle<oracle_, Index_> oracle,
@@ -115,7 +117,7 @@ public:
 
     ParallelDense(
         const std::vector<Index_>& cumulative, 
-        const std::vector<Index_>& mapping,
+        const CompressedMapping<Index_>& mapping,
         const std::vector<std::shared_ptr<const Matrix<Value_, Index_> > >& matrices, 
         const bool row,
         MaybeOracle<oracle_, Index_> oracle,
@@ -139,7 +141,7 @@ public:
 
     ParallelDense(
         const std::vector<Index_>& cumulative, 
-        const std::vector<Index_>& mapping,
+        const CompressedMapping<Index_>& mapping,
         const std::vector<std::shared_ptr<const Matrix<Value_, Index_> > >& matrices, 
         const bool row,
         MaybeOracle<oracle_, Index_> oracle,
@@ -182,11 +184,30 @@ private:
  ***********************/
 
 template<bool oracle_, typename Value_, typename Index_>
+class SparseNonFirstExtractor final : public SparseExtractor<oracle_, Value_, Index_> {
+public:
+    SparseNonFirstExtractor(std::unique_ptr<SparseExtractor<oracle_, Value_, Index_> > ext, Index_ offset) : my_ext(std::move(ext)), my_offset(offset) {}
+
+    SparseRange<Value_, Index_> fetch(const Index_ i, Value_* const value_buffer, Index_* const index_buffer) {
+        auto output = my_ext->fetch(i, value_buffer, index_buffer);
+        assert(output.index);
+        for (Index_ i = 0; i < output.number; ++i) {
+            index_buffer[i] = output.index[i] + my_offset;
+        }
+        output.index = index_buffer;
+        return output;
+    }
+private:
+    std::unique_ptr<SparseExtractor<oracle_, Value_, Index_> > my_ext;
+    Index_ my_offset;
+};
+
+template<bool oracle_, typename Value_, typename Index_>
 class ParallelFullSparse final : public SparseExtractor<oracle_, Value_, Index_> {
 public:
     ParallelFullSparse(
         const std::vector<Index_>& cumulative, 
-        const std::vector<Index_>&, // not actually used, just provided for consistency with the other constructors.
+        const CompressedMapping<Index_>&, // not actually used, just provided for consistency with the other constructors.
         const std::vector<std::shared_ptr<const Matrix<Value_, Index_> > >& matrices, 
         const bool row,
         MaybeOracle<oracle_, Index_> oracle,
@@ -217,6 +238,7 @@ public:
             }
             if (my_needs_index) {
                 const auto offset = my_cumulative[x];
+
                 for (Index_ y = 0; y < range.number; ++y) {
                     icopy[y] = range.index[y] + offset;
                 }
@@ -238,7 +260,7 @@ class ParallelBlockSparse final : public SparseExtractor<oracle_, Value_, Index_
 public:
     ParallelBlockSparse(
         const std::vector<Index_>& cumulative, 
-        const std::vector<Index_>& mapping,
+        const CompressedMapping<Index_>& mapping,
         const std::vector<std::shared_ptr<const Matrix<Value_, Index_> > >& matrices, 
         const bool row,
         MaybeOracle<oracle_, Index_> oracle,
@@ -299,7 +321,7 @@ class ParallelIndexSparse final : public SparseExtractor<oracle_, Value_, Index_
 public:
     ParallelIndexSparse(
         const std::vector<Index_>& cumulative, 
-        const std::vector<Index_>& mapping,
+        const CompressedMapping<Index_>& mapping,
         const std::vector<std::shared_ptr<const Matrix<Value_, Index_> > >& matrices, 
         const bool row,
         MaybeOracle<oracle_, Index_> oracle,
@@ -356,9 +378,9 @@ private:
     std::vector<Index_> my_which_matrix;
 };
 
-/*********************
- *** Perpendicular ***
- *********************/
+/****************************
+ *** Myopic Perpendicular ***
+ ****************************/
 
 template<typename Value_, typename Index_>
 class MyopicPerpendicularDense final : public MyopicDenseExtractor<Value_, Index_> {
@@ -366,7 +388,7 @@ public:
     template<typename ... Args_>
     MyopicPerpendicularDense(
         const std::vector<Index_>& cumulative, 
-        const std::vector<Index_>& mapping, 
+        const CompressedMapping<Index_>& mapping, 
         const std::vector<std::shared_ptr<const Matrix<Value_, Index_> > >& matrices, 
         const bool row, 
         const Args_& ... args
@@ -387,7 +409,7 @@ public:
 
 private:
     const std::vector<Index_>& my_cumulative;
-    const std::vector<Index_>& my_mapping;
+    const CompressedMapping<Index_>& my_mapping;
     std::vector<std::unique_ptr<MyopicDenseExtractor<Value_, Index_> > > my_exts;
 };
 
@@ -397,7 +419,7 @@ public:
     template<typename ... Args_>
     MyopicPerpendicularSparse(
         const std::vector<Index_>& cumulative, 
-        const std::vector<Index_>& mapping, 
+        const CompressedMapping<Index_>& mapping, 
         const std::vector<std::shared_ptr<const Matrix<Value_, Index_> > >& matrices, 
         const bool row,
         const Args_& ... args
@@ -418,69 +440,13 @@ public:
 
 private:
     const std::vector<Index_>& my_cumulative;
-    const std::vector<Index_>& my_mapping;
+    const CompressedMapping<Index_>& my_mapping;
     std::vector<std::unique_ptr<MyopicSparseExtractor<Value_, Index_> > > my_exts;
 };
 
-template<typename Index_, class Initialize_>
-void initialize_perp_oracular(
-    const std::vector<Index_>& cumulative, 
-    const std::vector<Index_>& mapping, 
-    const Oracle<Index_>& oracle, 
-    std::vector<Index_>& chosen, 
-    Initialize_ init
-) {
-    const auto ntotal = oracle.total();
-    chosen.reserve(ntotal);
-
-    struct Predictions {
-        bool consecutive = true;
-        Index_ start = 0;
-        Index_ number = 0;
-        std::vector<Index_> predictions;
-
-        void add(const Index_ p) {
-            if (consecutive) {
-                if (number == 0) {
-                    start = p;
-                    number = 1;
-                    return;
-                }
-                if (number + start == p) {
-                    ++number;
-                    return;
-                }
-                consecutive = false;
-                resize_container_to_Index_size(predictions, number);
-                std::iota(predictions.begin(), predictions.end(), start);
-            }
-
-            predictions.push_back(p);
-        }
-    };
-
-    const auto nmats = cumulative.size() - 1;
-    auto predictions = create_container_of_Index_size<std::vector<Predictions> >(nmats); // nmats should fit in an Index_, so this call is legal.
-    for (I<decltype(ntotal)> i = 0; i < ntotal; ++i) {
-        const auto prediction = oracle.get(i);
-        const Index_ choice = mapping[prediction];
-        chosen.push_back(choice);
-        predictions[choice].add(prediction - cumulative[choice]);
-    }
-
-    for (I<decltype(nmats)> x = 0; x < nmats; ++x) {
-        auto& current = predictions[x];
-        if (current.consecutive) {
-            if (current.number) {
-                init(x, std::make_shared<ConsecutiveOracle<Index_> >(current.start, current.number));
-            }
-        } else {
-            if (!current.predictions.empty()) {
-                init(x, std::make_shared<FixedVectorOracle<Index_> >(std::move(current.predictions)));
-            }
-        }
-    }
-}
+/******************************
+ *** Oracular Perpendicular ***
+ ******************************/
 
 template<typename Value_, typename Index_>
 class OracularPerpendicularDense final : public OracularDenseExtractor<Value_, Index_> {
@@ -488,18 +454,21 @@ public:
     template<typename ... Args_>
     OracularPerpendicularDense(
         const std::vector<Index_>& cumulative, 
-        const std::vector<Index_>& mapping, 
+        const CompressedMapping<Index_>& mapping, 
         const std::vector<std::shared_ptr<const Matrix<Value_, Index_> > >& matrices, 
         const bool row,
         std::shared_ptr<const Oracle<Index_> > ora, 
+        std::vector<SplitPredictions<Index_> > split_pred,
         const Args_& ... args
-    ) {
-        resize_container_to_Index_size(my_exts, matrices.size()); // number of matrices should fit in an I ndex_, so this call is allowed.
-        initialize_perp_oracular(
+    ) :
+        my_mapping(mapping),
+        my_oracle(std::move(ora))
+    {
+        resize_container_to_Index_size(my_exts, matrices.size()); // number of matrices should fit in an Index_, so this call is allowed.
+        split_oracles(
             cumulative,
-            mapping,
-            *ora,
-            my_segments,
+            my_oracle,
+            std::move(split_pred),
             [&](const Index_ x, std::shared_ptr<const Oracle<Index_> > subora) -> void {
                 my_exts[x] = matrices[x]->dense(row, std::move(subora), args...);
             }
@@ -507,16 +476,16 @@ public:
     }
 
     const Value_* fetch(const Index_ i, Value_* const buffer) {
-        const auto chosen = my_segments[my_used];
+        const auto chosen = my_mapping[my_oracle->get(my_used++)];
         const auto output = my_exts[chosen]->fetch(i, buffer);
-        ++my_used;
         return output;
     }
 
 private:
-    std::vector<Index_> my_segments;
-    std::vector<std::unique_ptr<OracularDenseExtractor<Value_, Index_> > > my_exts;
+    const CompressedMapping<Index_>& my_mapping;
+    std::shared_ptr<const Oracle<Index_> > my_oracle;
     PredictionIndex my_used = 0;
+    std::vector<std::unique_ptr<OracularDenseExtractor<Value_, Index_> > > my_exts;
 };
 
 template<typename Value_, typename Index_>
@@ -525,18 +494,21 @@ public:
     template<typename ... Args_>
     OracularPerpendicularSparse(
         const std::vector<Index_>& cumulative, 
-        const std::vector<Index_>& mapping, 
+        const CompressedMapping<Index_>& mapping, 
         const std::vector<std::shared_ptr<const Matrix<Value_, Index_> > >& matrices, 
         const bool row,
         std::shared_ptr<const Oracle<Index_> > ora, 
+        std::vector<SplitPredictions<Index_> > split_pred,
         const Args_& ... args
-    ) {
+    ) :
+        my_mapping(mapping),
+        my_oracle(std::move(ora))
+    {
         resize_container_to_Index_size(my_exts, matrices.size()); // number of matrices should fit in an Index_, so this call is legal.
-        initialize_perp_oracular(
+        split_oracles(
             cumulative,
-            mapping,
-            *ora,
-            my_segments,
+            my_oracle,
+            std::move(split_pred),
             [&](const Index_ x, std::shared_ptr<const Oracle<Index_> > subora) -> void {
                 my_exts[x] = matrices[x]->sparse(row, std::move(subora), args...);
             }
@@ -544,16 +516,16 @@ public:
     }
 
     SparseRange<Value_, Index_> fetch(Index_ i, Value_* vbuffer, Index_* ibuffer) {
-        const auto chosen = my_segments[my_used];
+        const auto chosen = my_mapping[my_oracle->get(my_used++)];
         const auto output = my_exts[chosen]->fetch(i, vbuffer, ibuffer);
-        ++my_used;
         return output;
     }
 
 private:
-    std::vector<Index_> my_segments;
-    std::vector<std::unique_ptr<OracularSparseExtractor<Value_, Index_> > > my_exts;
+    const CompressedMapping<Index_>& my_mapping;
+    std::shared_ptr<const Oracle<Index_> > my_oracle;
     PredictionIndex my_used = 0;
+    std::vector<std::unique_ptr<OracularSparseExtractor<Value_, Index_> > > my_exts;
 };
 
 }
@@ -586,6 +558,7 @@ public:
         my_cumulative.reserve(sanisizer::sum<I<decltype(my_cumulative.size())> >(nmats, 1));
         I<decltype(nmats)> sofar = 0;
         my_cumulative.push_back(0);
+        Index_ min_extent = std::numeric_limits<Index_>::max();
 
         for (I<decltype(nmats)> i = 0; i < nmats; ++i) {
             auto& current = my_matrices[i];
@@ -611,6 +584,7 @@ public:
                     my_matrices[sofar] = std::move(current);
                 }
                 my_cumulative.push_back(sanisizer::sum<Index_>(attest_for_Index(my_cumulative.back()), attest_for_Index(primary)));
+                min_extent = std::min(min_extent, primary);
                 ++sofar;
             }
         }
@@ -618,13 +592,8 @@ public:
         my_matrices.resize(sofar);
         nmats = sofar;
 
-        // At this point, the number of matrices must be no greater than the
-        // number of rows/columns of the combined matrix (as we've removed all
-        // non-contributing submatrices) and thus should fit into 'Index_';
-        // hence, using Index_ for the mapping should not overflow.
-        my_mapping.reserve(my_cumulative.back());
-        for (I<decltype(nmats)> i = 0; i < nmats; ++i) {
-            my_mapping.insert(my_mapping.end(), (my_by_row ? my_matrices[i]->nrow() : my_matrices[i]->ncol()), i);
+        if (nmats) {
+            my_mapping = DelayedBind_internal::CompressedMapping(min_extent, my_cumulative);
         }
 
         double denom = 0;
@@ -666,7 +635,7 @@ private:
 
     Index_ my_otherdim = 0;
     std::vector<Index_> my_cumulative;
-    std::vector<Index_> my_mapping;
+    DelayedBind_internal::CompressedMapping<Index_> my_mapping;
 
     double my_sparse_prop = 0, my_by_row_prop = 0;
     std::array<bool, 2> my_uses_oracle;
@@ -713,6 +682,113 @@ public:
     using Matrix<Value_, Index_>::sparse;
 
     /**********************************
+     ******* Parallel internals *******
+     **********************************/
+private:
+    template<bool sparse_, bool oracle_>
+    std::unique_ptr<Extractor<sparse_, oracle_, Value_, Index_> > create_parallel_block_extractor(
+        const bool row,
+        MaybeOracle<oracle_, Index_> ora,
+        const Index_ block_start,
+        const Index_ block_length,
+        const Options& opt
+    ) const {
+        if (block_length) {
+            const auto chosen = my_mapping[block_start];
+            if (chosen == my_mapping[block_start + block_length - 1]) {
+                const auto offset = my_cumulative[chosen];
+
+                auto ext = new_extractor<sparse_, oracle_>(
+                    *my_matrices[chosen],
+                    row,
+                    std::move(ora),
+                    static_cast<Index_>(block_start - offset),
+                    block_length,
+                    opt
+                );
+
+                if constexpr(sparse_) {
+                    if (offset && opt.sparse_extract_index) {
+                        return std::make_unique<DelayedBind_internal::SparseNonFirstExtractor<oracle_, Value_, Index_> >(std::move(ext), offset);
+                    }
+                }
+                return ext;
+            }
+        }
+
+        return std::make_unique<
+            typename std::conditional<
+                sparse_,
+                DelayedBind_internal::ParallelBlockSparse<oracle_, Value_, Index_>, 
+                DelayedBind_internal::ParallelDense<oracle_, Value_, Index_>
+            >::type
+        >(
+            my_cumulative,
+            my_mapping,
+            my_matrices,
+            row,
+            std::move(ora),
+            block_start,
+            block_length,
+            opt
+        );
+    }
+
+    template<bool sparse_, bool oracle_>
+    std::unique_ptr<Extractor<sparse_, oracle_, Value_, Index_> > create_parallel_index_extractor(
+        const bool row,
+        MaybeOracle<oracle_, Index_> ora,
+        VectorPtr<Index_> indices_ptr,
+        const Options& opt
+    ) const {
+        if (indices_ptr->size()) {
+            const auto chosen = my_mapping[indices_ptr->front()];
+            if (chosen == my_mapping[indices_ptr->back()]) {
+                const auto offset = my_cumulative[chosen];
+
+                if (offset) {
+                    const auto ptr2 = new std::vector<Index_>(*indices_ptr);
+                    indices_ptr.reset(ptr2);
+                    for (auto& i : *ptr2) {
+                        i -= offset;
+                    }
+                }
+
+                auto ext = new_extractor<sparse_, oracle_>(
+                    *my_matrices[chosen],
+                    row,
+                    std::move(ora),
+                    std::move(indices_ptr),
+                    opt
+                );
+
+                if constexpr(sparse_) {
+                    if (offset && opt.sparse_extract_index) {
+                        return std::make_unique<DelayedBind_internal::SparseNonFirstExtractor<oracle_, Value_, Index_> >(std::move(ext), offset);
+                    }
+                }
+                return ext;
+            }
+        }
+
+        return std::make_unique<
+            typename std::conditional<
+                sparse_,
+                DelayedBind_internal::ParallelIndexSparse<oracle_, Value_, Index_>, 
+                DelayedBind_internal::ParallelDense<oracle_, Value_, Index_>
+            >::type
+        >(
+            my_cumulative,
+            my_mapping,
+            my_matrices,
+            row,
+            std::move(ora),
+            std::move(indices_ptr),
+            opt
+        );
+    }
+
+    /**********************************
      ********** Myopic dense **********
      **********************************/
 public:
@@ -722,6 +798,7 @@ public:
     ) const {
         if (my_matrices.size() == 1) {
             return my_matrices[0]->dense(row, opt);
+
         } else if (row == my_by_row) {
             return std::make_unique<DelayedBind_internal::MyopicPerpendicularDense<Value_, Index_> >(
                 my_cumulative,
@@ -730,6 +807,7 @@ public:
                 row,
                 opt
             );
+
         } else {
             return std::make_unique<DelayedBind_internal::ParallelDense<false, Value_, Index_> >(
                 my_cumulative,
@@ -750,6 +828,7 @@ public:
     ) const {
         if (my_matrices.size() == 1) {
             return my_matrices[0]->dense(row, block_start, block_length, opt);
+
         } else if (row == my_by_row) {
             return std::make_unique<DelayedBind_internal::MyopicPerpendicularDense<Value_, Index_> >(
                 my_cumulative,
@@ -760,17 +839,9 @@ public:
                 block_length,
                 opt
             );
+
         } else {
-            return std::make_unique<DelayedBind_internal::ParallelDense<false, Value_, Index_> >(
-                my_cumulative,
-                my_mapping,
-                my_matrices,
-                row,
-                false,
-                block_start,
-                block_length,
-                opt
-            );
+            return create_parallel_block_extractor<false, false>(row, false, block_start, block_length, opt);
         }
     }
 
@@ -781,6 +852,7 @@ public:
     ) const {
         if (my_matrices.size() == 1) {
             return my_matrices[0]->dense(row, std::move(indices_ptr), opt);
+
         } else if (row == my_by_row) {
             return std::make_unique<DelayedBind_internal::MyopicPerpendicularDense<Value_, Index_> >(
                 my_cumulative,
@@ -790,16 +862,9 @@ public:
                 std::move(indices_ptr),
                 opt
             );
+
         } else {
-            return std::make_unique<DelayedBind_internal::ParallelDense<false, Value_, Index_> >(
-                my_cumulative,
-                my_mapping,
-                my_matrices,
-                row,
-                false,
-                std::move(indices_ptr),
-                opt
-            );
+            return create_parallel_index_extractor<false, false>(row, false, std::move(indices_ptr), opt);
         }
     }
 
@@ -813,7 +878,8 @@ private:
     ) const {
         if (my_matrices.size() == 1) {
             return my_matrices[0]->sparse(row, opt);
-        } else  if (row == my_by_row) {
+
+        } else if (row == my_by_row) {
             return std::make_unique<DelayedBind_internal::MyopicPerpendicularSparse<Value_, Index_> >(
                 my_cumulative,
                 my_mapping,
@@ -821,6 +887,7 @@ private:
                 row,
                 opt
             );
+
         } else {
             return std::make_unique<DelayedBind_internal::ParallelFullSparse<false, Value_, Index_> >(
                 my_cumulative,
@@ -841,6 +908,7 @@ private:
     ) const {
         if (my_matrices.size() == 1) {
             return my_matrices[0]->sparse(row, block_start, block_length, opt);
+
         } else if (row == my_by_row) {
             return std::make_unique<DelayedBind_internal::MyopicPerpendicularSparse<Value_, Index_> >(
                 my_cumulative,
@@ -851,17 +919,9 @@ private:
                 block_length,
                 opt
             );
+
         } else {
-            return std::make_unique<DelayedBind_internal::ParallelBlockSparse<false, Value_, Index_> >(
-                my_cumulative,
-                my_mapping,
-                my_matrices,
-                row,
-                false,
-                block_start,
-                block_length,
-                opt
-            );
+            return create_parallel_block_extractor<true, false>(row, false, block_start, block_length, opt);
         }
     }
 
@@ -872,6 +932,7 @@ private:
     ) const {
         if (my_matrices.size() == 1) {
             return my_matrices[0]->sparse(row, std::move(indices_ptr), opt);
+
         } else if (row == my_by_row) {
             return std::make_unique<DelayedBind_internal::MyopicPerpendicularSparse<Value_, Index_> >(
                 my_cumulative,
@@ -881,22 +942,51 @@ private:
                 std::move(indices_ptr),
                 opt
             );
+
         } else {
-            return std::make_unique<DelayedBind_internal::ParallelIndexSparse<false, Value_, Index_> >(
-                my_cumulative,
-                my_mapping,
-                my_matrices,
-                row,
-                false,
-                std::move(indices_ptr),
-                opt
-            );
+            return create_parallel_index_extractor<true, false>(row, false, std::move(indices_ptr), opt);
         }
     }
 
     /************************************
      ********** Oracular dense **********
      ************************************/
+private:
+    template<typename ... Args_>
+    std::unique_ptr<OracularDenseExtractor<Value_, Index_> > create_oracular_perpendicular_dense(
+        bool row,
+        std::shared_ptr<const Oracle<Index_> > oracle,
+        Args_&&... args
+    ) const {
+        auto split_pred = DelayedBind_internal::split_predictions(my_cumulative, my_mapping, *oracle);
+        const auto lone_comp = DelayedBind_internal::uses_lone_component(split_pred);
+
+        if (!lone_comp.has_value()) {
+            return std::make_unique<DelayedBind_internal::OracularPerpendicularDense<Value_, Index_> >(
+                my_cumulative,
+                my_mapping,
+                my_matrices,
+                row,
+                std::move(oracle),
+                std::move(split_pred),
+                std::forward<Args_>(args)...
+            );
+        } 
+
+        // If there's only a single component matrix that's used in the predictions,
+        // we return its extractor directly, possibly with a wrapper around the oracle.
+        if (*lone_comp == 0) {
+            return my_matrices[0]->dense(row, std::move(oracle), std::forward<Args_>(args)...);
+        } else {
+            const auto num_preds = split_pred[*lone_comp].number_of_calls;
+            return my_matrices[*lone_comp]->dense(
+                row,
+                std::make_shared<DelayedBind_internal::OffsetOracleWrapper<Index_> >(std::move(oracle), 0, num_preds, my_cumulative[*lone_comp]),
+                std::forward<Args_>(args)...
+            );
+        }
+    }
+
 public:
     std::unique_ptr<OracularDenseExtractor<Value_, Index_> > dense(
         const bool row,
@@ -905,20 +995,16 @@ public:
     ) const {
         if (my_matrices.size() == 1) {
             return my_matrices[0]->dense(row, std::move(oracle), opt);
+
         } else if (!my_uses_oracle[row]) {
             return std::make_unique<PseudoOracularDenseExtractor<Value_, Index_> >(
                 std::move(oracle),
                 dense(row, opt)
             );
+
         } else if (row == my_by_row) {
-            return std::make_unique<DelayedBind_internal::OracularPerpendicularDense<Value_, Index_> >(
-                my_cumulative,
-                my_mapping,
-                my_matrices,
-                row,
-                std::move(oracle),
-                opt
-            );
+            return create_oracular_perpendicular_dense(row, std::move(oracle), opt);
+
         } else {
             return std::make_unique<DelayedBind_internal::ParallelDense<true, Value_, Index_> >(
                 my_cumulative,
@@ -940,33 +1026,18 @@ public:
     ) const {
         if (my_matrices.size() == 1) {
             return my_matrices[0]->dense(row, std::move(oracle), block_start, block_length, opt);
+
         } else if (!my_uses_oracle[row]) {
             return std::make_unique<PseudoOracularDenseExtractor<Value_, Index_> >(
                 std::move(oracle),
                 dense(row, block_start, block_length, opt)
             );
+
         } else if (row == my_by_row) {
-            return std::make_unique<DelayedBind_internal::OracularPerpendicularDense<Value_, Index_> >(
-                my_cumulative,
-                my_mapping,
-                my_matrices,
-                row,
-                std::move(oracle),
-                block_start,
-                block_length,
-                opt
-            );
+            return create_oracular_perpendicular_dense(row, std::move(oracle), block_start, block_length, opt);
+
         } else {
-            return std::make_unique<DelayedBind_internal::ParallelDense<true, Value_, Index_> >(
-                my_cumulative,
-                my_mapping,
-                my_matrices,
-                row,
-                std::move(oracle),
-                block_start,
-                block_length,
-                opt
-            );
+            return create_parallel_block_extractor<false, true>(row, std::move(oracle), block_start, block_length, opt);
         }
     }
 
@@ -978,31 +1049,18 @@ public:
     ) const {
         if (my_matrices.size() == 1) {
             return my_matrices[0]->dense(row, std::move(oracle), std::move(indices_ptr), opt);
+
         } else if (!my_uses_oracle[row]) {
             return std::make_unique<PseudoOracularDenseExtractor<Value_, Index_> >(
                 std::move(oracle),
                 dense(row, std::move(indices_ptr), opt)
             );
+
         } else if (row == my_by_row) {
-            return std::make_unique<DelayedBind_internal::OracularPerpendicularDense<Value_, Index_> >(
-                my_cumulative,
-                my_mapping,
-                my_matrices,
-                row,
-                std::move(oracle),
-                std::move(indices_ptr),
-                opt
-            );
+            return create_oracular_perpendicular_dense(row, std::move(oracle), std::move(indices_ptr), opt);
+
         } else {
-            return std::make_unique<DelayedBind_internal::ParallelDense<true, Value_, Index_> >(
-                my_cumulative,
-                my_mapping,
-                my_matrices,
-                row,
-                std::move(oracle),
-                std::move(indices_ptr),
-                opt
-            );
+            return create_parallel_index_extractor<false, true>(row, std::move(oracle), std::move(indices_ptr), opt);
         }
     }
 
@@ -1010,6 +1068,42 @@ public:
      ********** Oracular sparse **********
      *************************************/
 private:
+    template<typename ... Args_>
+    std::unique_ptr<OracularSparseExtractor<Value_, Index_> > create_oracular_perpendicular_sparse(
+        bool row,
+        std::shared_ptr<const Oracle<Index_> > oracle,
+        Args_&&... args
+    ) const {
+        auto split_pred = DelayedBind_internal::split_predictions(my_cumulative, my_mapping, *oracle);
+        const auto lone_comp = DelayedBind_internal::uses_lone_component(split_pred);
+
+        if (!lone_comp.has_value()) {
+            return std::make_unique<DelayedBind_internal::OracularPerpendicularSparse<Value_, Index_> >(
+                my_cumulative,
+                my_mapping,
+                my_matrices,
+                row,
+                std::move(oracle),
+                std::move(split_pred),
+                std::forward<Args_>(args)...
+            );
+        }
+
+        // If there's only a single component matrix that's used in the predictions,
+        // we return its extractor directly, possibly with a wrapper around the oracle.
+        if (*lone_comp == 0) {
+            return my_matrices[0]->sparse(row, std::move(oracle), std::forward<Args_>(args)...);
+        } else {
+            const auto num_preds = split_pred[*lone_comp].number_of_calls;
+            return my_matrices[*lone_comp]->sparse(
+                row,
+                std::make_shared<DelayedBind_internal::OffsetOracleWrapper<Index_> >(std::move(oracle), 0, num_preds, my_cumulative[*lone_comp]),
+                std::forward<Args_>(args)...
+            );
+        }
+    }
+
+public:
     std::unique_ptr<OracularSparseExtractor<Value_, Index_> > sparse(
         const bool row,
         std::shared_ptr<const Oracle<Index_> > oracle,
@@ -1017,20 +1111,16 @@ private:
     ) const {
         if (my_matrices.size() == 1) {
             return my_matrices[0]->sparse(row, std::move(oracle), opt);
+
         } else if (!my_uses_oracle[row]) {
             return std::make_unique<PseudoOracularSparseExtractor<Value_, Index_> >(
                 std::move(oracle),
                 sparse(row, opt)
             );
+
         } else if (row == my_by_row) {
-            return std::make_unique<DelayedBind_internal::OracularPerpendicularSparse<Value_, Index_> >(
-                my_cumulative,
-                my_mapping,
-                my_matrices,
-                row,
-                std::move(oracle),
-                opt
-            );
+            return create_oracular_perpendicular_sparse(row, std::move(oracle), opt);
+
         } else {
             return std::make_unique<DelayedBind_internal::ParallelFullSparse<true, Value_, Index_> >(
                 my_cumulative,
@@ -1052,33 +1142,18 @@ private:
     ) const {
         if (my_matrices.size() == 1) {
             return my_matrices[0]->sparse(row, std::move(oracle), block_start, block_length, opt);
+
         } else if (!my_uses_oracle[row]) {
             return std::make_unique<PseudoOracularSparseExtractor<Value_, Index_> >(
                 std::move(oracle),
                 sparse(row, block_start, block_length, opt)
             );
+
         } else if (row == my_by_row) {
-            return std::make_unique<DelayedBind_internal::OracularPerpendicularSparse<Value_, Index_> >(
-                my_cumulative,
-                my_mapping,
-                my_matrices,
-                row,
-                std::move(oracle),
-                block_start,
-                block_length,
-                opt
-            );
+            return create_oracular_perpendicular_sparse(row, std::move(oracle), block_start, block_length, opt);
+
         } else {
-            return std::make_unique<DelayedBind_internal::ParallelBlockSparse<true, Value_, Index_> >(
-                my_cumulative,
-                my_mapping,
-                my_matrices,
-                row,
-                std::move(oracle),
-                block_start,
-                block_length,
-                opt
-            );
+            return create_parallel_block_extractor<true, true>(row, std::move(oracle), block_start, block_length, opt);
         }
     }
 
@@ -1090,31 +1165,18 @@ private:
     ) const {
         if (my_matrices.size() == 1) {
             return my_matrices[0]->sparse(row, std::move(oracle), std::move(indices_ptr), opt);
+
         } else if (!my_uses_oracle[row]) {
             return std::make_unique<PseudoOracularSparseExtractor<Value_, Index_> >(
                 std::move(oracle),
                 sparse(row, std::move(indices_ptr), opt)
             );
+
         } else if (row == my_by_row) {
-            return std::make_unique<DelayedBind_internal::OracularPerpendicularSparse<Value_, Index_> >(
-                my_cumulative,
-                my_mapping,
-                my_matrices,
-                row,
-                std::move(oracle),
-                std::move(indices_ptr),
-                opt
-            );
+            return create_oracular_perpendicular_sparse(row, std::move(oracle), std::move(indices_ptr), opt);
+
         } else {
-            return std::make_unique<DelayedBind_internal::ParallelIndexSparse<true, Value_, Index_> >(
-                my_cumulative,
-                my_mapping,
-                my_matrices,
-                row,
-                std::move(oracle),
-                std::move(indices_ptr),
-                opt
-            );
+            return create_parallel_index_extractor<true, true>(row, std::move(oracle), std::move(indices_ptr), opt);
         }
     }
 };

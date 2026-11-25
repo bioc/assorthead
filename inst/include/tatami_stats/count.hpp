@@ -181,7 +181,7 @@ void count_running(const bool row, const tatami::Matrix<Value_, Index_>& mat, Ou
  * On output, this will contain the row/column counts.
  * @param condition Function to indicate whether a value should be counted. 
  * This function is responsible for handling any NaNs that might be present in `p`.
- * This function should be thread-safe.
+ * This function should be thread-safe, with no dependencies between calls.
  * @param opt Further options.
  */
 template<typename Value_, typename Index_, typename Output_, class Condition_>

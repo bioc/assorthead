@@ -3,8 +3,12 @@
 
 #include <cstddef>
 #include <vector>
+#include <optional>
+#include <algorithm>
 
 #include "tatami/tatami.hpp"
+#include "sanisizer/sanisizer.hpp"
+#include "jiwoo/jiwoo.hpp"
 
 #include "../utils.hpp"
 #include "../sparse_dot_product.hpp"
@@ -78,10 +82,10 @@ void multiply_sparse_column_with_multiple_vectors_internal(
         std::vector<tatami::SparseRange<LeftValue_, LeftIndex_> > left_ranges;
         std::vector<LeftIndex_> left_non_empty;
         {
-            const LeftIndex_ max_block_cols = sanisizer::min(length, options.block_size);
+            const auto max_block_cols = sanisizer::min(length, options.block_size);
             left_vbuffers.reserve(max_block_cols);
             left_ibuffers.reserve(max_block_cols);
-            for (LeftIndex_ cd = 0; cd < max_block_cols; ++cd) {
+            for (I<decltype(max_block_cols)> cd = 0; cd < max_block_cols; ++cd) {
                 left_vbuffers.emplace_back(tatami::cast_Index_to_container_size<std::vector<LeftValue_> >(left_NR));
                 left_ibuffers.emplace_back(tatami::cast_Index_to_container_size<std::vector<LeftIndex_> >(left_NR));
             }
@@ -259,19 +263,67 @@ void multiply_sparse_column_with_multiple_vectors(
     const std::vector<Output_*>& output,
     const MultiplySparseColumnWithMultipleVectorsOptions& options
 ) {
+    const auto left_NR = left.nrow();
+    const auto common_dim = left.ncol();
     const auto right_vectors = right.size();
     typedef I<decltype(right_vectors)> RightVectors;
-    multiply_sparse_column_with_multiple_vectors(
-        left,
-        right_vectors,
-        [&](const RightVectors rc) -> const RightValue_* {
-            return right[rc];
-        },
-        [&](const RightVectors rc) -> Output_* {
-            return output[rc];
-        },
-        options
-    );
+    for (RightVectors rv = 0; rv < right_vectors; ++rv) {
+        std::fill_n(output[rv], left_NR, 0);
+    }
+
+    const bool do_parallel = options.num_threads > 1;
+    std::optional<std::vector<std::optional<jiwoo::EquilengthArrays<Output_> > > > tmp_results;
+    if (do_parallel) {
+        tmp_results.emplace(sanisizer::cast<I<decltype(tmp_results->size())> >(options.num_threads - 1));
+    }
+
+    const auto num_used = tatami::parallelize([&](int t, LeftIndex_ start, LeftIndex_ length) -> void {
+        std::optional<jiwoo::EquilengthArrays<Output_> > tmp_output;
+
+        Output_* const * output_ptrs;
+        if (!do_parallel || t == 0) {
+            output_ptrs = output.data();
+        } else {
+            tmp_output.emplace(
+                sanisizer::cast<I<decltype(tmp_output->size())> >(right_vectors),
+                static_cast<std::size_t>(left_NR), // cast to size_t is safe due to the tatami contract.
+                0
+            );
+            output_ptrs = tmp_output->get();
+        }
+
+        multiply_sparse_column_with_multiple_vectors_internal(
+            left,
+            start,
+            length,
+            left_NR,
+            right_vectors,
+            [&](const RightVectors rv) -> const RightValue_* {
+                return right[rv];
+            },
+            [&](const RightVectors rv) -> Output_* {
+                return output_ptrs[rv];
+            },
+            options
+        );
+
+        if (do_parallel && t > 0) {
+            (*tmp_results)[t - 1] = std::move(tmp_output);
+        }
+    }, common_dim, options.num_threads);
+
+    if (do_parallel) {
+        for (int u = 1; u < num_used; ++u) {
+            const auto& tmp = *((*tmp_results)[u - 1]);
+            for (RightVectors rv = 0; rv < right_vectors; ++rv) {
+                const auto tmpvec = tmp[rv];
+                const auto outptr = output[rv];
+                for (LeftIndex_ lr = 0; lr < left_NR; ++lr) {
+                    outptr[lr] += tmpvec[lr];
+                }
+            }
+        }
+    }
 }
 
 }

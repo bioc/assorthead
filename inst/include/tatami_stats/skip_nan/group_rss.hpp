@@ -12,8 +12,8 @@
 #include "tatami/tatami.hpp"
 #include "sanisizer/sanisizer.hpp"
 #include "quickstats/quickstats.hpp"
+#include "jiwoo/jiwoo.hpp"
 
-#include "../utils.hpp"
 #include "../group_rss.hpp"
 
 /**
@@ -84,8 +84,8 @@ void group_rss_direct(
     const bool row,
     const tatami::Matrix<Value_, Index_>& mat, 
     const Group_* const group, 
-    const std::size_t num_groups, 
-    GroupRssBuffers<Output_, Count_>& output,
+    const Group_ num_groups, 
+    const GroupRssBuffers<Output_, Count_>& output,
     const GroupRssOptions<Output_>& opt
 ) {
     const auto dim = (row ? mat.nrow() : mat.ncol());
@@ -120,7 +120,7 @@ void group_rss_direct(
                         ++cur_sizes[b];
                     }
                 }
-                for (std::size_t g = 0; g < num_groups; ++g) {
+                for (Group_ g = 0; g < num_groups; ++g) {
                     const auto actual_size = full_group_sizes[g] - cur_sizes[g];
                     cur_sizes[g] = actual_size;
                     output.count[g][s + x] = actual_size;
@@ -136,7 +136,7 @@ void group_rss_direct(
                         cur_rss[g] += delta * delta;
                     }
                 }
-                for (std::size_t g = 0; g < num_groups; ++g) {
+                for (Group_ g = 0; g < num_groups; ++g) {
                     if (cur_sizes[g] > 0) { // preserve RSS = 0 for empty groups, otherwise placeholder mean might cause problems.
                         const Output_ my_rss = cur_rss[g] + cur_means[g] * cur_means[g] * (cur_sizes[g] - cur_non_zeros[g]);
                         output.rss[g][s + x] = my_rss;
@@ -172,7 +172,7 @@ void group_rss_direct(
                         ++cur_sizes[g];
                     }
                 }
-                for (std::size_t g = 0; g < num_groups; ++g) {
+                for (Group_ g = 0; g < num_groups; ++g) {
                     output.count[g][s + x] = cur_sizes[g];
                 }
                 group_rss_finish_means(num_groups, cur_sizes.data(), cur_means, static_cast<Index_>(s + x), output.mean, opt.mean_placeholder);
@@ -186,7 +186,7 @@ void group_rss_direct(
                         cur_rss[g] += delta * delta;
                     }
                 }
-                for (std::size_t g = 0; g < num_groups; ++g) {
+                for (Group_ g = 0; g < num_groups; ++g) {
                     output.rss[g][s + x] = cur_rss[g];
                 }
 
@@ -203,31 +203,31 @@ void group_rss_running(
     const bool row,
     const tatami::Matrix<Value_, Index_>& mat,
     const Group_* const group, 
-    const std::size_t num_groups, 
-    GroupRssBuffers<Output_, Count_>& output,
+    const Group_ num_groups, 
+    const GroupRssBuffers<Output_, Count_>& output,
     const GroupRssOptions<Output_>& opt
 ) {
     const auto dim = (row ? mat.nrow() : mat.ncol());
-    for (std::size_t g = 0; g < num_groups; ++g) {
+    for (Group_ g = 0; g < num_groups; ++g) {
         std::fill_n(output.rss[g], dim, 0);
         std::fill_n(output.count[g], dim, 0);
     }
 
     const auto otherdim = (row ? mat.ncol() : mat.nrow());
     if (otherdim == 0) {
-        for (std::size_t g = 0; g < num_groups; ++g) {
+        for (Group_ g = 0; g < num_groups; ++g) {
             std::fill_n(output.mean[g], dim, opt.mean_placeholder);
         }
         return; 
     } else {
-        for (std::size_t g = 0; g < num_groups; ++g) {
+        for (Group_ g = 0; g < num_groups; ++g) {
             std::fill_n(output.mean[g], dim, 0);
         }
     }
 
     const bool do_parallel = opt.num_threads > 1;
-    std::optional<std::vector<std::optional<std::vector<std::vector<Output_> > > > > all_partial_mean, all_partial_rss;
-    std::optional<std::vector<std::optional<std::vector<std::vector<Count_> > > > > all_partial_count;
+    std::optional<std::vector<std::optional<jiwoo::EquilengthArrays<Output_> > > > all_partial_mean, all_partial_rss;
+    std::optional<std::vector<std::optional<jiwoo::EquilengthArrays<Count_> > > > all_partial_count;
     if (do_parallel) {
         // -1, as we'll repurpose the RSS output buffer to store the partial RSS of the first thread.
         all_partial_rss.emplace(sanisizer::cast<I<decltype(all_partial_rss->size())> >(opt.num_threads - 1));
@@ -237,14 +237,12 @@ void group_rss_running(
 
     const bool is_sparse = mat.is_sparse();
     const int nused = tatami::parallelize([&](int thread, Index_ s, Index_ l) -> void {
-        Output_** mean_ptrs;
-        Output_** rss_ptrs;
-        std::optional<std::vector<Output_*> > tmp_mean_ptrs, tmp_rss_ptrs;
-        std::optional<std::vector<std::vector<Output_> > > cur_mean, cur_rss;
-        Count_** count_ptrs;
-        std::optional<std::vector<Count_*> > tmp_count_ptrs;
-        std::optional<std::vector<std::vector<Count_> > > cur_count;
+        std::optional<jiwoo::EquilengthArrays<Output_> > cur_mean, cur_rss;
+        std::optional<jiwoo::EquilengthArrays<Count_> > cur_count;
 
+        Output_* const * mean_ptrs;
+        Output_* const * rss_ptrs;
+        Count_* const * count_ptrs;
         if (!do_parallel) {
             // Storing mean and RSS directly in the output vector to cut down two allocations if we're not working in parallel.
             mean_ptrs = output.mean.data();
@@ -253,34 +251,32 @@ void group_rss_running(
 
         } else {
             // Storing the partial RSS directly in the output vectors to save ourselves an allocation if we're in the first thread.
-            // We can't do the same for the mean, though, as we need to keep the partial mean and the global mean separate for the reduction.
-            cur_mean.emplace(sanisizer::cast<I<decltype(cur_mean->size())> >(num_groups));
-            tmp_mean_ptrs.emplace(sanisizer::cast<I<decltype(tmp_mean_ptrs->size())> >(num_groups));
-            for (std::size_t g = 0; g < num_groups; ++g) {
-                tatami::resize_container_to_Index_size((*cur_mean)[g], dim);
-                (*tmp_mean_ptrs)[g] = (*cur_mean)[g].data();
-            }
-            mean_ptrs = tmp_mean_ptrs->data();
-
-            cur_count.emplace(sanisizer::cast<I<decltype(cur_count->size())> >(num_groups));
-            tmp_count_ptrs.emplace(sanisizer::cast<I<decltype(tmp_count_ptrs->size())> >(num_groups));
-            for (std::size_t g = 0; g < num_groups; ++g) {
-                tatami::resize_container_to_Index_size((*cur_count)[g], dim);
-                (*tmp_count_ptrs)[g] = (*cur_count)[g].data();
-            }
-            count_ptrs = tmp_count_ptrs->data();
-
             if (thread == 0) {
                 rss_ptrs = output.rss.data();
             } else {
-                cur_rss.emplace(sanisizer::cast<I<decltype(cur_rss->size())> >(num_groups));
-                tmp_rss_ptrs.emplace(sanisizer::cast<I<decltype(tmp_rss_ptrs->size())> >(num_groups));
-                for (std::size_t g = 0; g < num_groups; ++g) {
-                    tatami::resize_container_to_Index_size((*cur_rss)[g], dim);
-                    (*tmp_rss_ptrs)[g] = (*cur_rss)[g].data();
-                }
-                rss_ptrs = tmp_rss_ptrs->data();
+                cur_rss.emplace(
+                    sanisizer::cast<I<decltype(cur_rss->size())> >(num_groups),
+                    static_cast<std::size_t>(dim), // cast to size_t is safe due to the tatami contract.
+                    0
+                );
+                rss_ptrs = cur_rss->get();
             }
+
+            // We can't do the same for the mean, though, as we need to keep the partial mean and the global mean separate for the reduction.
+            cur_mean.emplace(
+                sanisizer::cast<I<decltype(cur_mean->size())> >(num_groups),
+                static_cast<std::size_t>(dim),
+                0
+            );
+            mean_ptrs = cur_mean->get();
+
+            // Similarly, we need to keep the global count separate from the partial count for reduction.
+            cur_count.emplace(
+                sanisizer::cast<I<decltype(cur_count->size())> >(num_groups),
+                static_cast<std::size_t>(dim),
+                0
+            );
+            count_ptrs = cur_count->get();
         }
 
         if (is_sparse) {
@@ -288,7 +284,7 @@ void group_rss_running(
             auto vbuffer = tatami::create_container_of_Index_size<std::vector<Value_> >(dim);
             auto ibuffer = tatami::create_container_of_Index_size<std::vector<Index_> >(dim);
             auto nonzeros = sanisizer::create<std::vector<std::vector<Count_> > >(num_groups);
-            for (std::size_t g = 0; g < num_groups; ++g) {
+            for (Group_ g = 0; g < num_groups; ++g) {
                 tatami::resize_container_to_Index_size(nonzeros[g], dim);
             }
 
@@ -296,11 +292,13 @@ void group_rss_running(
             for (Index_ x = 0; x < l; ++x) {
                 auto out = ext->fetch(vbuffer.data(), ibuffer.data());
                 const auto grp = group[s + x];
+                ++cur_group_size[grp];
+
                 const auto mptr = mean_ptrs[grp];
                 const auto rptr = rss_ptrs[grp];
                 const auto cptr = count_ptrs[grp];
-                ++cur_group_size[grp];
                 auto& nnz = nonzeros[grp];
+
                 for (Index_ i = 0; i < out.number; ++i) {
                     const auto d = out.index[i];
                     const auto val = out.value[i];
@@ -312,12 +310,13 @@ void group_rss_running(
                 }
             }
 
-            for (std::size_t g = 0; g < num_groups; ++g) {
+            for (Group_ g = 0; g < num_groups; ++g) {
                 const auto mptr = mean_ptrs[g];
                 const auto rptr = rss_ptrs[g];
                 const auto cptr = count_ptrs[g];
                 const auto& nnz = nonzeros[g];
                 const auto curtotal = cur_group_size[g];
+
                 for (Index_ d = 0; d < dim; ++d) {
                     auto& unskipped_total = cptr[d];
                     unskipped_total = curtotal - unskipped_total; // could be zero, so the update with zeros needs to be safe.
@@ -335,6 +334,7 @@ void group_rss_running(
                 const auto mptr = mean_ptrs[grp];
                 const auto rptr = rss_ptrs[grp];
                 const auto cptr = count_ptrs[grp];
+
                 for (Index_ d = 0; d < dim; ++d) {
                     const auto val = out[d];
                     if (!std::isnan(val)) {
@@ -359,7 +359,7 @@ void group_rss_running(
         const auto& ap_rss = *all_partial_rss;
         const auto& ap_count = *all_partial_count;
 
-        for (std::size_t g = 0; g < num_groups; ++g) {
+        for (Group_ g = 0; g < num_groups; ++g) {
             const auto cur_global_count = output.count[g];
             for (int u = 0; u < nused; ++u) {
                 const auto& cur_count = (*(ap_count[u]))[g];
@@ -370,7 +370,7 @@ void group_rss_running(
         }
 
         // Computing the global mean.
-        for (std::size_t g = 0; g < num_groups; ++g) {
+        for (Group_ g = 0; g < num_groups; ++g) {
             const auto cur_global_count = output.count[g];
             const auto cur_global_mean = output.mean[g];
 
@@ -388,7 +388,7 @@ void group_rss_running(
 
         // Combining the RSS. We need to use the safe variant of recenter_rss(), just to protect against the
         // case where a group has no observations within a particular thread. 
-        for (std::size_t g = 0; g < num_groups; ++g) {
+        for (Group_ g = 0; g < num_groups; ++g) {
             const auto cur_global_mean = output.mean[g];
             const auto cur_output = output.rss[g];
             for (int u = 0; u < nused; ++u) {
@@ -408,7 +408,7 @@ void group_rss_running(
         }
     }
 
-    for (std::size_t g = 0; g < num_groups; ++g) {
+    for (Group_ g = 0; g < num_groups; ++g) {
         const auto mptr = output.mean[g];
         const auto cptr = output.count[g];
         for (Index_ d = 0; d < dim; ++d) {
@@ -447,8 +447,8 @@ void group_rss(
     bool row,
     const tatami::Matrix<Value_, Index_>& mat,
     const Group_* const group,
-    const std::size_t num_groups,
-    GroupRssBuffers<Output_, Count_>& output,
+    const Group_ num_groups,
+    const GroupRssBuffers<Output_, Count_>& output,
     const GroupRssOptions<Output_>& opt
 ) {
     assert(sanisizer::is_equal(num_groups, output.mean.size()));
@@ -517,7 +517,7 @@ GroupRssResult<Output_, Count_> group_rss(
     bool row,
     const tatami::Matrix<Value_, Index_>& mat,
     const Group_* const group,
-    const std::size_t num_groups,
+    const Group_ num_groups,
     const GroupRssOptions<Output_>& opt
 ) {
     GroupRssResult<Output_, Count_> output;
@@ -531,7 +531,7 @@ GroupRssResult<Output_, Count_> group_rss(
     sanisizer::resize(buffers.count, num_groups);
 
     const auto dim = (row ? mat.nrow() : mat.ncol());
-    for (std::size_t g = 0; g < num_groups; ++g) {
+    for (Group_ g = 0; g < num_groups; ++g) {
         tatami::resize_container_to_Index_size(output.mean[g], dim
 #ifdef TATAMI_STATS_TEST_DIRTY
             , -1

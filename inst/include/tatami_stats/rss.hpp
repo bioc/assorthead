@@ -182,7 +182,7 @@ void rss_running(bool row, const tatami::Matrix<Value_, Index_>& mat, RssBuffers
             for (Index_ x = 0; x < l; ++x) {
                 auto out = ext->fetch(buffer.data());
                 for (Index_ d = 0; d < dim; ++d) {
-                    quickstats::update_rss(mean_ptr[d], rss_ptr[d], out[d], x + 1); // increment is safe as ' x + 1 <= l' fits in an index.
+                    quickstats::update_rss(mean_ptr[d], rss_ptr[d], out[d], x + 1); // increment is safe as ' x + 1 <= l' fits in an Index_.
                 }
             }
         }

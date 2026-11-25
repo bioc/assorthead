@@ -2,8 +2,10 @@
 #define SANISIZER_HPP
 
 #include "cast.hpp"
-#include "arithmetic.hpp"
-#include "attest.hpp"
+#include "sum.hpp"
+#include "product.hpp"
+#include "Bounded.hpp"
+#include "Constant.hpp"
 #include "comparisons.hpp"
 #include "create.hpp"
 #include "nd_offset.hpp"

@@ -192,6 +192,10 @@ RssResult<Output_> rss(const std::size_t num_total, const Input_* const ptr, Rss
 /**
  * Update the mean and RSS by adding a new value using Welford's method.
  *
+ * @tparam Output_ Floating-point type of the output statistics.
+ * @tparam Input_ Numeric type of the inut value.
+ * @tparam Count_ Integer type of the number of values.
+ *
  * @param mean On input, the mean of previous values.
  * If no previous values were provided, this should be set to zero. 
  * On output, the updated mean after including the latest value.
@@ -199,7 +203,7 @@ RssResult<Output_> rss(const std::size_t num_total, const Input_* const ptr, Rss
  * If no previous values were provided, this should be set to zero. 
  * On output, the updated RSS after including the latest value.
  * @param value New value to update the mean/RSS.
- * @param num_after Number of values used to compute the updated mean/RSS, after adding the latest `value`.
+ * @param num_total Number of values used to compute the updated mean/RSS, after adding the latest `value`.
  * This should always be positive.
  */
 template<typename Output_ = double, typename Input_, typename Count_>
@@ -214,6 +218,9 @@ void update_rss(Output_& mean, Output_& rss, const Input_ value, const Count_ nu
  * Update the mean and RSS by adding any number of zeros using Welford's method.
  * This assumes that `num_total > 0`; if this cannot be guaranteed, use `update_rss_with_zeros()` instead.
  *
+ * @tparam Output_ Floating-point type of the output statistics.
+ * @tparam Count_ Integer type of the number of values.
+ *
  * @param mean On input, the mean of previous values.
  * If no previous values were provided, this should be set to zero. 
  * On output, the updated mean after including the zeros.
@@ -222,7 +229,7 @@ void update_rss(Output_& mean, Output_& rss, const Input_ value, const Count_ nu
  * On output, the updated RSS after including the zeros.
  * @param num_zeros Number of zeros to be added.
  * This may be zero.
- * @param num_total Number of values used to compute the updated mean/RSS, after adding any number of zeros.
+ * @param num_total Number of values used to compute the updated mean/RSS, after adding the specified number of zeros.
  * This should be positive and no less than `num_total`.
  */
 template<typename Output_ = double, typename Count_>
@@ -236,7 +243,10 @@ void update_rss_with_zeros_unsafe(Output_& mean, Output_& rss, const Count_ num_
 
 /**
  * Update the mean and RSS with any number of zeros using Welford's method.
- * This is a slightly slower version of `update_rss_with_zeros_unsafe()` that avoids problems if `num_total == 0`.
+ * This is a slightly slower version of `update_rss_with_zeros_unsafe()` that handles `num_total == 0`.
+ *
+ * @tparam Output_ Floating-point type of the output statistics.
+ * @tparam Count_ Integer type of the number of values.
  *
  * @param mean On input, the mean of previous values.
  * If no previous values were provided, this should be set to zero. 
@@ -244,16 +254,25 @@ void update_rss_with_zeros_unsafe(Output_& mean, Output_& rss, const Count_ num_
  * @param rss On input, the RSS of previous values.
  * If no previous values were provided, this should be set to zero. 
  * On output, the updated RSS after including the zeros.
- * @param num_before Number of values used to compute the input values of `mean` and `rss`. 
+ * @param num_zeros Number of zero values to be added.
  * This may be zero.
  * @param num_total Number of values used to compute the updated mean/RSS, after adding any number of zeros.
  * This may be zero but should be no less than `num_total`.
  */
 template<typename Output_ = double, typename Count_>
 void update_rss_with_zeros(Output_& mean, Output_& rss, const Count_ num_zeros, const Count_ num_total) {
-    if (num_total) { 
-        update_rss_with_zeros_unsafe(mean, rss, num_zeros, num_total);
-    }
+    assert(num_total >= 0);
+    assert(num_total >= num_zeros);
+
+    // We add '1' to both the numerator and denominator if it's empty,  which ensures we get a ratio of 1 and a no-op to the mean and rss.
+    // This is guaranteed to not overflow Count_ as the sum will just be 1 if empty == 1.
+    // We use this approach to avoid introducing a 'if (num_total == 0)' conditional that interferes with autovectorization,
+    // at the cost of doing unnecessary work if there are many 'num_total == 0' cases.
+    const Count_ empty = (num_total == 0);
+    const auto ratio = static_cast<Output_>(num_total - num_zeros + empty) / static_cast<Output_>(num_total + empty);
+
+    rss += mean * mean * ratio * num_zeros;
+    mean *= ratio;
 }
 
 /**
@@ -510,17 +529,18 @@ private:
  * In many cases, `old_mean` will be NaN when `num_total == 0` due to division by zero.
  * If `num_total > 0` or `old_mean == 0` cannot be guaranteed, consider using `recenter_rss()` instead.
  *
- * @param num_total Total number of elements used to compute the RSS.
+ * @tparam Count_ Integer type of the number of values.
+ * @tparam Float_ Floating-point type of the various statistics.
+ *
+ * @param num_total Total number of values used to compute the RSS.
  * @param old_rss The old value of the RSS.
  * @param old_mean The old mean used to compute the RSS.
  * @param new_mean The new mean. 
  *
- * @tparam Float_ Floating-point type of the various statistics.
- *
  * @return The recentered RSS.
  */
-template<typename Float_>
-Float_ recenter_rss_unsafe(const std::size_t num_total, const Float_ old_rss, const Float_ old_mean, const Float_ new_mean) {
+template<typename Count_, typename Float_>
+Float_ recenter_rss_unsafe(const Count_ num_total, const Float_ old_rss, const Float_ old_mean, const Float_ new_mean) {
     assert(num_total > 0 || old_mean == 0);
     const Float_ delta = old_mean - new_mean;
     return old_rss + num_total * delta * delta;
@@ -528,26 +548,26 @@ Float_ recenter_rss_unsafe(const std::size_t num_total, const Float_ old_rss, co
 
 /**
  * Recenter the residual sum of squares, i.e., sum of squares from a different mean.
- * This is a safer version of `recenter_rss_unsafe()` that correctly handles `num_total == 0`, at the cost of some performance.
+ * This is a safer version of `recenter_rss_unsafe()` that correctly handles `num_total == 0` and an `old_mean` of NaN, at the cost of some performance.
  *
- * @param num_total Total number of elements used to compute the RSS.
+ * @tparam Count_ Integer type of the number of values.
+ * @tparam Float_ Floating-point type of the various statistics.
+ *
+ * @param num_total Total number of values used to compute the RSS.
  * This should be non-negative.
  * @param old_rss The old value of the RSS.
  * @param old_mean The old mean used to compute the RSS.
- * This is ignored if `num_total == 0`.
- * @param new_mean The new mean. 
- *
- * @tparam Float_ Floating-point type of the various statistics.
+ * If `num_total == 0`, this is ignored and may be set to NaN; this NaN will not propagate to the output.
+ * @param new_mean The new mean.
  *
  * @return The recentered RSS, or `old_rss` (which should be zero) if `num_total == 0`.
  */
-template<typename Float_>
-Float_ recenter_rss(const std::size_t num_total, const Float_ old_rss, const Float_ old_mean, const Float_ new_mean) {
-    if (num_total == 0) {
-        return old_rss;
-    } else {
-        return recenter_rss_unsafe(num_total, old_rss, old_mean, new_mean);
-    }
+template<typename Count_, typename Float_>
+Float_ recenter_rss(const Count_ num_total, const Float_ old_rss, const Float_ old_mean, const Float_ new_mean) {
+    // If num_total == 0, we avoid the old_mean of NaN and just return old_rss by setting delta == 0.
+    // We minimize the scope of the conditional to make it easier to auto-vectorize, based on Godbolt experiments with GCC and clang.
+    const Float_ delta = (num_total ? old_mean : new_mean) - new_mean;
+    return old_rss + num_total * delta * delta;
 }
 
 /**
